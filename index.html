@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tampa — one tile</title>
+<style>
+  html,body{margin:0;height:100%;background:#0d1117;overflow:hidden;font:12px/1.4 ui-monospace,monospace;color:#c9d1d9}
+  #hud{position:fixed;left:12px;top:12px;background:#0d1117cc;border:1px solid #30363d;border-radius:6px;padding:10px 12px;white-space:pre}
+  #hud b{color:#58a6ff;font-weight:600}
+</style>
+</head>
+<body>
+<div id="hud">loading tile…</div>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+
+const T = await (await fetch('tile.json')).json();
+const m = T.meta, W = m.widths;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fc4e8);
+scene.fog = new THREE.Fog(0x9fc4e8, 900, 2600);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 1, 6000);
+camera.position.set(320, 220, 420);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 10, 0);
+controls.maxPolarAngle = Math.PI/2.05;
+controls.update();
+
+scene.add(new THREE.HemisphereLight(0xcfe4ff, 0x35404d, 1.1));
+const sun = new THREE.DirectionalLight(0xfff2d8, 2.0);
+sun.position.set(-300, 500, 260);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0008;
+sun.shadow.normalBias = 0.6;
+const sc = sun.shadow.camera;
+sc.left = -700; sc.right = 700; sc.top = 700; sc.bottom = -700; sc.far = 1600;
+scene.add(sun);
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(4000, 4000),
+  new THREE.MeshStandardMaterial({color:0x6f7a6a, roughness:1}));
+ground.rotation.x = -Math.PI/2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// --- helper: merge non-indexed triangles into one geometry per material ---
+function merge(tris){
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(tris, 3));
+  g.computeVertexNormals();
+  return g;
+}
+function tri(out, a, b, c){
+  out.push(a[0],a[1],a[2], b[0],b[1],b[2], c[0],c[1],c[2]);
+}
+
+// --- streets: flat ribbons, width by class ---
+const streetByClass = {};
+for (const s of T.streets) (streetByClass[s.c] ||= []).push(s);
+const streetMat = {
+  highway:  new THREE.MeshStandardMaterial({color:0x3b3f45, roughness:0.95}),
+  arterial: new THREE.MeshStandardMaterial({color:0x44484e, roughness:0.95}),
+  collector:new THREE.MeshStandardMaterial({color:0x4a4e54, roughness:0.95}),
+  local:    new THREE.MeshStandardMaterial({color:0x51555b, roughness:0.95}),
+  service:  new THREE.MeshStandardMaterial({color:0x585c62, roughness:1}),
+  path:     new THREE.MeshStandardMaterial({color:0x8b8577, roughness:1}),
+};
+let streetTris = 0;
+for (const [cls, list] of Object.entries(streetByClass)){
+  const tris = [], hw = (W[cls] ?? 7) / 2;
+  for (const {p} of list){
+    for (let i=0;i<p.length-1;i++){
+      const [x1,z1]=p[i], [x2,z2]=p[i+1];
+      const dx=x2-x1, dz=z2-z1, L=Math.hypot(dx,dz); if (L<0.5) continue;
+      const nx=-dz/L*hw, nz=dx/L*hw;
+      const A=[x1+nx,0.05,z1+nz], B=[x1-nx,0.05,z1-nz],
+            C=[x2+nx,0.05,z2+nz], D=[x2-nx,0.05,z2-nz];
+      tri(tris,A,C,B); tri(tris,C,D,B);
+    }
+  }
+  if (!tris.length) continue;
+  const mesh = new THREE.Mesh(merge(tris), streetMat[cls] ?? streetMat.local);
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  streetTris += tris.length/9;
+}
+
+// --- water ---
+const waterTris = [];
+for (const w of T.water){
+  const pts = w.p.slice(0, -1).map(([x,z]) => new THREE.Vector2(x, z));
+  const idx = THREE.ShapeUtils.triangulateShape(pts, []);
+  for (const [a,b,c] of idx) tri(waterTris, [pts[a].x,0.15,pts[a].y], [pts[c].x,0.15,pts[c].y], [pts[b].x,0.15,pts[b].y]);
+}
+if (waterTris.length)
+  scene.add(new THREE.Mesh(merge(waterTris), new THREE.MeshStandardMaterial({color:0x2f6f8f, roughness:0.25, metalness:0.1})));
+
+// --- buildings: extruded footprints, height from tags else median (guessed) ---
+const bTris = [], bTrisG = [], capTris = [];
+const tint = (k) => {
+  const h = [...(k||'building')].reduce((a,c)=>a+c.charCodeAt(0),0);
+  return new THREE.Color().setHSL(0.09 + (h%7)*0.012, 0.10, 0.52 + (h%5)*0.035);
+};
+let tallest = 0;
+for (const b of T.buildings){
+  const pts = b.p.slice(0, -1).map(([x,z]) => new THREE.Vector2(x, z));
+  if (pts.length < 3) continue;
+  const idx = THREE.ShapeUtils.triangulateShape(pts, []);
+  const h = b.h;
+  const out = b.g ? bTrisG : bTris;
+  tallest = Math.max(tallest, h);
+  for (const [a,c,d] of idx) tri(out, [pts[a].x,h,pts[a].y], [pts[c].x,h,pts[c].y], [pts[d].x,h,pts[d].y]);
+  for (let i=0;i<pts.length;i++){
+    const p1 = pts[i], p2 = pts[(i+1)%pts.length];
+    tri(out, [p1.x,0,p1.y], [p2.x,0,p2.y], [p2.x,h,p2.y]);
+    tri(out, [p1.x,0,p1.y], [p2.x,h,p2.y], [p1.x,h,p1.y]);
+  }
+}
+// split into meshes by material so guessed heights read differently
+function addBuildings(tris, color, rough){
+  if (!tris.length) return;
+  const mesh = new THREE.Mesh(merge(tris), new THREE.MeshStandardMaterial({color, roughness:rough, side:THREE.DoubleSide}));
+  mesh.castShadow = true;      // no receiveShadow: kills shadow acne stripes on facades
+  scene.add(mesh);
+}
+addBuildings(bTris, 0xd8cdb6, 0.85);   // tagged height
+addBuildings(bTrisG, 0xb6a894, 0.9);   // guessed height (flag)
+
+const c = m.counts;
+document.getElementById('hud').textContent =
+`Tampa, FL — ONE OSM TILE
+bbox ${m.bbox.map(v=>v.toFixed(4)).join(', ')}
+streets   ${c.streets} ways / ${streetTris} quads
+buildings ${c.buildings}  (guessed h: ${c.guessed})
+water     ${c.water} polys  tallest ${tallest.toFixed(0)} m
+fallback height ${m.fallback_height} m
+${m.attribution}
+orbit: drag / wheel   ·   R = ride (W/S throttle, A/D steer, Shift fast)`;
+
+// --- rider: first-person ride ---
+const clock = new THREE.Clock();
+const keys = {};
+const rider = {on:false, x:0, z:0, yaw:0, v:0};
+window.rider = rider;
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if (k === 'r'){
+    rider.on = !rider.on;
+    controls.enabled = !rider.on;
+    if (rider.on) camera.position.set(rider.x, 1.7, rider.z);
+    else { controls.target.set(0, 10, 0); camera.position.set(320, 220, 420); controls.update(); }
+  }
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+function step(dt){
+  if (rider.on){
+    if (keys['a'] || keys['arrowleft'])  rider.yaw += 1.7*dt;
+    if (keys['d'] || keys['arrowright']) rider.yaw -= 1.7*dt;
+    const want = (keys['w'] || keys['arrowup'] ? 1 : 0) - (keys['s'] || keys['arrowdown'] ? 0.6 : 0);
+    const top = keys['shift'] ? 12 : 4.5;
+    rider.v += (want*top - rider.v) * Math.min(1, 3*dt);
+    rider.x -= Math.sin(rider.yaw) * rider.v * dt;
+    rider.z -= Math.cos(rider.yaw) * rider.v * dt;
+    camera.position.set(rider.x, 1.7, rider.z);
+    camera.rotation.set(0, rider.yaw, 0, 'YXZ');
+  } else {
+    controls.update();
+  }
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(() => setAnimationLoopStep());
+function setAnimationLoopStep(){ step(Math.min(clock.getDelta(), 0.05)); }
+window.step = window.tick = (n = 1, dt = 1/60) => { for (let i=0;i<n;i++) step(dt); };
+window.player = { toggle: (on) => { keys['w']=false; rider.on = on ?? !rider.on; controls.enabled = !rider.on;
+  if (rider.on) camera.position.set(rider.x, 1.7, rider.z);
+  else { controls.target.set(0,10,0); camera.position.set(320,220,420); controls.update(); } } };
+window.__ready = {streets: c.streets, buildings: c.buildings, meshes: scene.children.length, tallest, rider};
+
+</script>
+</body>
+</html>
