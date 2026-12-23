@@ -1,5 +1,7 @@
 # Tampa — one OSM tile
 
+**Play it: https://happydestiny79.github.io/tampa-ride/** — repo `happydestiny79/tampa-ride` (public, Pages from `main` root).
+
 Downtown Tampa, 1.8 × 1.3 km of real OpenStreetMap data, rendered as a drivable three.js scene.
 Tile bbox: `-82.4700, 27.9420, -82.4460, 27.9580` (W,S,E,N).
 
