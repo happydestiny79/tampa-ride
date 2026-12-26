@@ -18,6 +18,7 @@
 <script type="module">
 import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 
 const T = await (await fetch('tile.json')).json();
 const m = T.meta, W = m.widths;
@@ -139,12 +140,151 @@ function addBuildings(tris, color, rough){
 addBuildings(bTris, 0xd8cdb6, 0.85);   // tagged height
 addBuildings(bTrisG, 0xb6a894, 0.9);   // guessed height (flag)
 
+// --- trees: instanced trunks + canopies along streets, clear of roads/buildings/water ---
+let seed = 0x2f6e2b1;
+const rand = () => {
+  seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+const inPoly = (x, z, pts) => {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, zi] = pts[i], [xj, zj] = pts[j];
+    if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+};
+const CELL = 2, blocked = new Set();
+const bkey = (ix, iz) => ix * 100003 + iz;
+const stampSeg = (x1, z1, x2, z2, hw) => {
+  const dx = x2 - x1, dz = z2 - z1, L2 = dx * dx + dz * dz || 1;
+  const minX = Math.min(x1, x2) - hw - 1, maxX = Math.max(x1, x2) + hw + 1;
+  const minZ = Math.min(z1, z2) - hw - 1, maxZ = Math.max(z1, z2) + hw + 1;
+  for (let iz = Math.floor(minZ / CELL); iz <= Math.floor(maxZ / CELL); iz++)
+    for (let ix = Math.floor(minX / CELL); ix <= Math.floor(maxX / CELL); ix++) {
+      const cx = ix * CELL + CELL / 2, cz = iz * CELL + CELL / 2;
+      const t = Math.max(0, Math.min(1, ((cx - x1) * dx + (cz - z1) * dz) / L2));
+      const px = x1 + t * dx, pz = z1 + t * dz;
+      if ((cx - px) ** 2 + (cz - pz) ** 2 <= (hw + 0.6) ** 2) blocked.add(bkey(ix, iz));
+    }
+};
+for (const s of T.streets) {
+  const hw = (W[s.c] ?? 7) / 2 + 0.6;
+  const p = s.p;
+  for (let i = 0; i < p.length - 1; i++) {
+    const [x1, z1] = p[i], [x2, z2] = p[i + 1];
+    if (Math.hypot(x2 - x1, z2 - z1) >= 0.5) stampSeg(x1, z1, x2, z2, hw);
+  }
+}
+for (const poly of [...T.buildings.map(b => b.p.slice(0, -1)), ...T.water.map(w => w.p.slice(0, -1))]) {
+  let minX = 1e9, maxX = -1e9, minZ = 1e9, maxZ = -1e9;
+  for (const [x, z] of poly) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z); }
+  for (let iz = Math.floor(minZ / CELL); iz <= Math.floor(maxZ / CELL); iz++)
+    for (let ix = Math.floor(minX / CELL); ix <= Math.floor(maxX / CELL); ix++) {
+      const x = ix * CELL + CELL / 2, z = iz * CELL + CELL / 2;
+      if (inPoly(x, z, poly)) blocked.add(bkey(ix, iz));
+    }
+}
+const trees = [];
+const taken = new Set();
+const TREE_SPACING = 11, TREE_CELL = 2.5;
+for (const s of T.streets) {
+  const hw = (W[s.c] ?? 7) / 2;
+  const p = s.p;
+  for (let i = 0; i < p.length - 1; i++) {
+    const [x1, z1] = p[i], [x2, z2] = p[i + 1];
+    const dx = x2 - x1, dz = z2 - z1, L = Math.hypot(dx, dz);
+    if (L < 0.5) continue;
+    const nx = -dz / L, nz = dx / L;
+    const steps = Math.max(1, Math.floor(L / TREE_SPACING));
+    for (const side of [-1, 1]) {
+      for (let k = 0; k <= steps; k++) {
+        const t = (k + 0.5) / steps;
+        const mx = x1 + dx * t, mz = z1 + dz * t;
+        const off = hw + 1.4 + rand() * 3.4;
+        const x = mx + nx * off * side + (rand() - 0.5) * 2.2;
+        const z = mz + nz * off * side + (rand() - 0.5) * 2.2;
+        if (x < -1500 || x > 1500 || z < -1250 || z > 1250) continue;
+        let bad = false;
+        for (let oz = -1; oz <= 1 && !bad; oz++)
+          for (let ox = -1; ox <= 1; ox++)
+            if (blocked.has(bkey(Math.floor((x + ox * CELL) / CELL), Math.floor((z + oz * CELL) / CELL)))) { bad = true; break; }
+        if (bad) continue;
+        const gx = Math.floor(x / TREE_CELL), gz = Math.floor(z / TREE_CELL);
+        if (taken.has(gx * 100003 + gz)) continue;
+        taken.add(gx * 100003 + gz);
+        trees.push([x, z, rand() < 0.2 ? 'conifer' : 'broad', 0.85 + rand() * 0.5]);
+      }
+    }
+  }
+}
+let treeList = trees;
+if (treeList.length > 4500) {
+  const idx = treeList.map((_, i) => i);
+  idx.sort((a, b) => ((a * 2654435761) >>> 0) - ((b * 2654435761) >>> 0));
+  treeList = idx.slice(0, 4500).map(i => trees[i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+}
+const broadTrees = treeList.filter(t => t[2] === 'broad');
+const coniferTrees = treeList.filter(t => t[2] === 'conifer');
+const broadGeo = mergeGeometries([
+  (() => { const g = new THREE.SphereGeometry(1, 8, 6); g.scale(1.5, 1.15, 1.5); g.translate(0, 2.0, 0); return g; })(),
+  (() => { const g = new THREE.SphereGeometry(1, 8, 6); g.scale(1.1, 0.9, 1.1); g.translate(0.65, 1.5, 0.2); return g; })(),
+  (() => { const g = new THREE.SphereGeometry(1, 8, 6); g.scale(1.15, 0.95, 1.15); g.translate(-0.6, 1.55, -0.15); return g; })(),
+  (() => { const g = new THREE.SphereGeometry(1, 8, 6); g.scale(0.95, 0.8, 0.95); g.translate(0.1, 1.15, 0.72); return g; })(),
+]);
+const coniferGeo = mergeGeometries([
+  (() => { const g = new THREE.ConeGeometry(1.1, 1.15, 9, 3); g.translate(0, 1.1, 0); return g; })(),
+  (() => { const g = new THREE.ConeGeometry(1.05, 1.15, 9, 3); g.translate(0, 1.82, 0); return g; })(),
+  (() => { const g = new THREE.ConeGeometry(0.95, 1.15, 9, 3); g.translate(0, 2.54, 0); return g; })(),
+  (() => { const g = new THREE.ConeGeometry(0.8, 1.15, 9, 3); g.translate(0, 3.26, 0); return g; })(),
+]);
+const trunkGeo = new THREE.CylinderGeometry(0.13, 0.22, 2.0, 6);
+trunkGeo.translate(0, 1.0, 0);
+const trunkMesh = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 }), treeList.length);
+trunkMesh.castShadow = true;
+const broadMesh = new THREE.InstancedMesh(broadGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 }), broadTrees.length);
+broadMesh.castShadow = true;
+const coniferMesh = new THREE.InstancedMesh(coniferGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 }), coniferTrees.length);
+coniferMesh.castShadow = true;
+const dummy = new THREE.Object3D(), leafTint = new THREE.Color();
+let bi = 0, ci = 0;
+treeList.forEach(([x, z, type, scale], i) => {
+  dummy.position.set(x, 0, z);
+  dummy.scale.setScalar(scale);
+  dummy.rotation.y = rand() * Math.PI * 2;
+  dummy.updateMatrix();
+  trunkMesh.setMatrixAt(i, dummy.matrix);
+  leafTint.setHSL(0.07, 0.25 + rand() * 0.18, 0.22 + rand() * 0.12);
+  trunkMesh.setColorAt(i, leafTint);
+  if (type === 'broad') {
+    broadMesh.setMatrixAt(bi, dummy.matrix);
+    leafTint.setHSL(0.28 + rand() * 0.07, 0.42 + rand() * 0.18, 0.24 + rand() * 0.16);
+    broadMesh.setColorAt(bi, leafTint);
+    bi++;
+  } else {
+    coniferMesh.setMatrixAt(ci, dummy.matrix);
+    leafTint.setHSL(0.3 + rand() * 0.05, 0.45 + rand() * 0.12, 0.2 + rand() * 0.1);
+    coniferMesh.setColorAt(ci, leafTint);
+    ci++;
+  }
+});
+trunkMesh.instanceMatrix.needsUpdate = true;
+trunkMesh.instanceColor.needsUpdate = true;
+broadMesh.instanceMatrix.needsUpdate = true;
+broadMesh.instanceColor.needsUpdate = true;
+coniferMesh.instanceMatrix.needsUpdate = true;
+coniferMesh.instanceColor.needsUpdate = true;
+scene.add(trunkMesh, broadMesh, coniferMesh);
+
 const c = m.counts;
 document.getElementById('hud').textContent =
 `Tampa, FL — ONE OSM TILE
 bbox ${m.bbox.map(v=>v.toFixed(4)).join(', ')}
 streets   ${c.streets} ways / ${streetTris} quads
 buildings ${c.buildings}  (guessed h: ${c.guessed})
+trees     ${treeList.length}  (${broadTrees.length} broad / ${coniferTrees.length} conifer)
 water     ${c.water} polys  tallest ${tallest.toFixed(0)} m
 fallback height ${m.fallback_height} m
 ${m.attribution}
@@ -193,7 +333,9 @@ window.step = window.tick = (n = 1, dt = 1/60) => { for (let i=0;i<n;i++) step(d
 window.player = { toggle: (on) => { keys['w']=false; rider.on = on ?? !rider.on; controls.enabled = !rider.on;
   if (rider.on) camera.position.set(rider.x, 1.7, rider.z);
   else { controls.target.set(0,10,0); camera.position.set(320,220,420); controls.update(); } } };
-window.__ready = {streets: c.streets, buildings: c.buildings, meshes: scene.children.length, tallest, rider};
+window.__ready = {streets: c.streets, buildings: c.buildings, trees: treeList.length, meshes: scene.children.length, tallest, rider};
+window.__trees = treeList;
+window.__cam = {camera, controls};
 
 </script>
 </body>
