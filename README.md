@@ -31,7 +31,7 @@ python3 tampa_tile.py --osm raw.osm --out tile.json # convert a saved XML (offli
 | streets | 5,087 ways → 36,468 flat quads, width by highway class (2–16 m) |
 | buildings | 775 footprints, earcut top cap + walls, height from `height` / `building:levels` |
 | guessed heights | 386 (no height tag) → median of known heights, 15.5 m, drawn greyer + HUD count |
-| trees | 4,500 instanced (3,551 broad / 949 conifer) — trunks + 4-lobe canopies, placed along streets |
+| trees | 4,500 instanced (3,627 broad / 873 conifer) — trunks + 4-lobe canopies, placed along streets |
 | water | 22 polygons (Hillsborough River, Garrison Channel) |
 | tallest | 178.9 m at 27.94688, -82.45908 = 100 North Tampa |
 
